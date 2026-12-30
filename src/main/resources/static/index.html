@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogiSmart Delivery Optimizer</title>
+<style>
+  :root { --ink:#1f2937; --muted:#6b7280; --line:#e5e7eb; --brand:#2563eb; --good:#15803d; --bg:#f8fafc; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:18px 28px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:14px; }
+  main { max-width:1100px; margin:0 auto; padding:20px 28px 60px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:18px 20px; margin-bottom:18px; }
+  h2 { margin:0 0 12px; font-size:16px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .card b { display:block; font-size:22px; }
+  .card span { color:var(--muted); font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; font-size:13px; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  input[type=number], select { padding:7px 9px; border:1px solid #cbd5e1; border-radius:6px; font-size:14px; width:90px; }
+  select { width:auto; }
+  button { padding:8px 14px; border:1px solid #cbd5e1; background:#fff; border-radius:6px; font-size:14px; cursor:pointer; }
+  button.primary { background:var(--brand); border-color:var(--brand); color:#fff; }
+  .hint, .note { color:var(--muted); font-size:13px; margin-top:8px; }
+  .good { color:var(--good); font-weight:600; }
+  .error { color:#b91c1c; }
+  .scroll { max-height:420px; overflow:auto; }
+  .scroll td, .scroll th { white-space:nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LogiSmart Delivery Optimizer</h1>
+  <p>Reads the delivery data, checks it, plans trips, and compares the result with the current plan.</p>
+</header>
+<main>
+
+  <section id="data">
+    <h2>1. Data summary</h2>
+    <div class="cards" id="dataCards"></div>
+    <div class="note" id="dataNotes"></div>
+  </section>
+
+  <section id="controls">
+    <h2>2. Run the optimizer</h2>
+    <div class="controls">
+      <label for="shifts">Shifts per vehicle</label>
+      <input type="number" id="shifts" min="1" max="60" value="15">
+      <button class="primary" id="runBtn">Run optimization</button>
+      <button id="oneBtn">One shift only</button>
+    </div>
+    <div class="hint">One shift is a single 480-minute working day for each vehicle. The full batch needs more shifts because the fleet cannot deliver 1,800 orders in a day.</div>
+    <div class="error" id="runError"></div>
+  </section>
+
+  <section id="kpis" hidden>
+    <h2>3. Baseline vs optimized</h2>
+    <table>
+      <thead><tr><th>Measure</th><th class="num">Baseline (current plan)</th><th class="num">Optimized</th><th class="num">Change</th></tr></thead>
+      <tbody id="kpiBody"></tbody>
+    </table>
+    <div class="note" id="kpiNotes"></div>
+  </section>
+
+  <section id="trips" hidden>
+    <h2>4. Planned trips</h2>
+    <div class="controls">
+      <label for="hubFilter">Hub</label>
+      <select id="hubFilter">
+        <option value="">All hubs</option>
+        <option>North Hub</option><option>South Hub</option><option>East Hub</option><option>West Hub</option>
+      </select>
+      <button id="showBtn">Show trips</button>
+      <span class="hint" id="tripCount"></span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th class="num">Trip</th><th>Hub</th><th>Vehicle</th><th class="num">Shift</th><th>Window</th>
+          <th class="num">Orders</th><th class="num">Load kg</th><th class="num">Util %</th><th>Route</th>
+          <th class="num">km</th><th class="num">min</th><th class="num">Cost</th></tr></thead>
+        <tbody id="tripBody"></tbody>
+      </table>
+    </div>
+    <div class="note" id="unallocNote"></div>
+  </section>
+</main>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const fmt = (x, d = 2) => Number(x).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const int = x => Number(x).toLocaleString('en-IN');
+
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+  function card(value, label) {
+    const d = document.createElement('div'); d.className = 'card';
+    const b = document.createElement('b'); b.textContent = value;
+    const s = document.createElement('span'); s.textContent = label;
+    d.append(b, s); return d;
+  }
+
+  function row(cells, numFrom) {
+    const tr = document.createElement('tr');
+    cells.forEach((c, i) => {
+      const td = document.createElement('td');
+      if (numFrom !== undefined && i >= numFrom) td.className = 'num';
+      td.textContent = c; tr.appendChild(td);
+    });
+    return tr;
+  }
+
+  async function getJson(url, options) {
+    const res = await fetch(url, options);
+    if (!res.ok) throw new Error(url + ' failed (' + res.status + ')');
+    return res.json();
+  }
+
+  async function loadSummary() {
+    const s = await getJson('/api/summary');
+    const box = $('dataCards'); clear(box);
+    box.append(
+      card(int(s.orders), 'orders read'),
+      card(int(s.validOrders), 'valid orders'),
+      card(int(s.errorCount), 'rejected orders'),
+      card(int(s.availableVehicles) + ' / ' + int(s.vehicles), 'vehicles available'),
+      card(int(s.places), 'hubs and zones'));
+    Object.entries(s.ordersByHub).forEach(([k, v]) => box.append(card(int(v), k + ' orders')));
+    Object.entries(s.ordersByPriority).forEach(([k, v]) => box.append(card(int(v), k.toLowerCase() + ' priority')));
+    Object.entries(s.ordersByVehicleType).forEach(([k, v]) => box.append(card(int(v), k + ' orders')));
+    const notes = $('dataNotes'); clear(notes);
+    const lines = s.warnings.concat(s.errors);
+    notes.textContent = lines.length ? lines.join('  |  ') : 'No data problems found.';
+  }
+
+  function saving(p) { return (p >= 0 ? '-' : '+') + fmt(Math.abs(p)) + '%'; }
+
+  function showKpis(k) {
+    const body = $('kpiBody'); clear(body);
+    body.append(
+      row(['Orders planned', int(k.orders) + ' (all)', int(k.allocatedOrders) + ' of ' + int(k.orders)
+        + ' (' + fmt(k.allocationRatePct, 1) + '%)', ''], 1),
+      row(['Distance for the planned orders (km)', fmt(k.baselineDistanceForAllocatedKm), fmt(k.optimizedDistanceKm),
+        saving(k.distanceSavingPct)], 1),
+      row(['Cost for the planned orders (Rs)', fmt(k.baselineCostForAllocated), fmt(k.optimizedCost),
+        saving(k.costSavingPct)], 1),
+      row(['Trips', 'not planned in the data', int(k.trips), ''], 1),
+      row(['Shifts needed', 'not planned in the data', int(k.shiftsUsed) + ' (of ' + int(k.shiftsAllowed) + ' allowed)', ''], 1),
+      row(['Mean vehicle load (utilisation)', 'no vehicle plan', fmt(k.meanUtilisationPct) + '%', ''], 1),
+      row(['Orders per trip', '1 per order', fmt(k.avgOrdersPerTrip), ''], 1),
+      row(['On-time rate', fmt(k.baselineOnTimeRatePct) + '%', 'not claimed', ''], 1),
+      row(['Average delay (min)', fmt(k.baselineAvgDelayMin), 'not claimed', ''], 1));
+    const n = $('kpiNotes');
+    n.textContent = 'Distance and cost are compared on the same ' + int(k.allocatedOrders)
+      + ' orders. Baseline cost assumes each order used its required vehicle type. '
+      + 'On-time rate and delay are baseline figures only, because the data has no departure times. '
+      + 'The whole supplied baseline for all ' + int(k.orders) + ' orders is ' + fmt(k.baselineDistanceKm) + ' km.';
+    $('kpis').hidden = false; $('trips').hidden = false;
+  }
+
+  async function showTrips() {
+    const hub = $('hubFilter').value;
+    const trips = await getJson('/api/trips?limit=200' + (hub ? '&hub=' + encodeURIComponent(hub) : ''));
+    const body = $('tripBody'); clear(body);
+    trips.forEach(t => body.append(row([t.tripNo, t.hub, t.vehicleId + ' (' + t.vehicleType + ')', t.shift, t.window,
+      t.orders, fmt(t.loadKg), fmt(t.utilisationPct, 1), t.route, fmt(t.distanceKm), fmt(t.timeMin, 1), fmt(t.cost)], 0)));
+    $('tripCount').textContent = 'Showing ' + trips.length + ' trips (first 200 at most).';
+    const u = await getJson('/api/unallocated');
+    $('unallocNote').textContent = u.total === 0
+      ? 'Every order was allocated to a vehicle.'
+      : u.total + ' orders could not be allocated. Example: ' + (u.orders[0].orderId + ' - ' + u.orders[0].reason) + '.';
+  }
+
+  async function run(shifts) {
+    $('runError').textContent = '';
+    $('shifts').value = shifts;
+    try {
+      const k = await getJson('/api/optimize?shifts=' + encodeURIComponent(shifts), { method: 'POST' });
+      showKpis(k);
+      await showTrips();
+    } catch (e) { $('runError').textContent = 'Could not run: ' + e.message; }
+  }
+
+  $('runBtn').addEventListener('click', () => run(parseInt($('shifts').value, 10) || 15));
+  $('oneBtn').addEventListener('click', () => run(1));
+  $('showBtn').addEventListener('click', () => showTrips().catch(e => $('runError').textContent = e.message));
+  loadSummary().catch(e => $('dataNotes').textContent = 'Could not load data summary: ' + e.message);
+</script>
+</body>
+</html>
